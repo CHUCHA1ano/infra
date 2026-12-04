@@ -1,8 +1,15 @@
+# Secrets / local environment
+.env
+docker-compose.override.yaml
+
+# Logs
+*.log
+
+# OS
+.DS_Store
+
 # Compiled class file
 *.class
-
-# Log file
-*.log
 
 # BlueJ files
 *.ctxt

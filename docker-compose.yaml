@@ -1,0 +1,320 @@
+# jACApp infrastructure — the master compose for the whole system.
+#
+# This repository contains infrastructure only: no application code lives here.
+# Every service keeps its own Dockerfile in its own repository, and this compose
+# assembles them. The service repositories must be cloned next to this folder:
+#
+#   jACApp/
+#   ├── infra/          ← this repository
+#   ├── apiGateway/
+#   ├── authService/
+#   ├── userService/
+#   ├── orderService/
+#   └── paymentService/
+#
+# Usage:
+#   1. copy .env.example to .env and fill the values
+#   2. docker compose up --build -d
+#
+# Only the gateway publishes a port (8080). Host access to Keycloak, Kafka or
+# MongoDB for debugging is opt-in via docker-compose.override.yaml (git-ignored,
+# see docker-compose.override.example.yaml).
+#
+# First start imports the Keycloak realm. To re-import after changing
+# ../authService/realm/jacapp-realm.json: docker compose down -v && docker compose up --build -d
+
+services:
+  # --- Authentication Service DB (owned by Keycloak) ---
+  keycloak-db:
+    image: postgres:15-alpine
+    container_name: auth-service-postgres
+    environment:
+      POSTGRES_DB: ${KC_DB_NAME:-keycloakdb}
+      POSTGRES_USER: ${KC_DB_USERNAME:-keycloak}
+      POSTGRES_PASSWORD: ${KC_DB_PASSWORD:?KC_DB_PASSWORD_is_required}
+    volumes:
+      - keycloak_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - jacapp-network
+
+  # --- Authentication Service (Keycloak with custom SPI providers + realm import) ---
+  keycloak:
+    build: ../authService
+    container_name: auth-service-keycloak
+    depends_on:
+      keycloak-db:
+        condition: service_healthy
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://keycloak-db:5432/${KC_DB_NAME:-keycloakdb}
+      KC_DB_USERNAME: ${KC_DB_USERNAME:-keycloak}
+      KC_DB_PASSWORD: ${KC_DB_PASSWORD:?KC_DB_PASSWORD_is_required}
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KC_BOOTSTRAP_ADMIN_USERNAME:?KC_BOOTSTRAP_ADMIN_USERNAME_is_required}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_BOOTSTRAP_ADMIN_PASSWORD:?KC_BOOTSTRAP_ADMIN_PASSWORD_is_required}
+      JC_CLIENT_SECRET: ${JC_CLIENT_SECRET:?JC_CLIENT_SECRET_is_required}
+      JAVA_OPTS_APPEND: "-Dkeycloak.migration.replace-placeholders=true"
+      KC_HOSTNAME_STRICT: "false"
+      KC_HTTP_ENABLED: "true"
+      KC_HEALTH_ENABLED: "true"
+      KC_METRICS_ENABLED: "true"
+      KC_LOG_LEVEL: info
+    healthcheck:
+      test: >-
+        exec 3<>/dev/tcp/localhost/9000 &&
+        echo -e 'GET /health/ready HTTP/1.0\r\n\r\n' >&3 &&
+        cat <&3 | grep -q '200 OK'
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 60s
+    networks:
+      - jacapp-network
+
+  # --- User Service DB ---
+  user-db:
+    image: postgres:15-alpine
+    container_name: user-service-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-userdb}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD_is_required}
+    volumes:
+      - user_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d ${POSTGRES_DB:-userdb}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - jacapp-network
+
+  # --- Redis (User Service cache) ---
+  redis:
+    image: redis:7-alpine
+    container_name: user-service-redis
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - jacapp-network
+
+  # --- User Service (not exposed: reachable only via the gateway) ---
+  user-app:
+    build: ../userService
+    container_name: user-service-app
+    depends_on:
+      user-db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+      - POSTGRES_HOST=user-db
+      - POSTGRES_DB=${POSTGRES_DB:-userdb}
+      - POSTGRES_USER=${POSTGRES_USER:-postgres}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD_is_required}
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - KEYCLOAK_ADMIN_URL=http://keycloak:8080
+      - KEYCLOAK_JWK_SET_URI=http://keycloak:8080/realms/jacapp/protocol/openid-connect/certs
+      - KEYCLOAK_CLIENT_SECRET=${JC_CLIENT_SECRET:?JC_CLIENT_SECRET_is_required}
+      - INTERNAL_API_KEY=${INTERNAL_API_KEY:?INTERNAL_API_KEY_is_required}
+    healthcheck:
+      test: ["CMD-SHELL", "wget --spider -q http://localhost:8081/api-docs || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 40s
+    networks:
+      - jacapp-network
+
+  # --- Order Service DB ---
+  order-db:
+    image: postgres:15-alpine
+    container_name: order-service-postgres
+    environment:
+      POSTGRES_DB: ${ORDER_DB_NAME:-orderdb}
+      POSTGRES_USER: ${ORDER_DB_USERNAME:-postgres}
+      POSTGRES_PASSWORD: ${ORDER_DB_PASSWORD:?ORDER_DB_PASSWORD_is_required}
+    volumes:
+      - order_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${ORDER_DB_USERNAME:-postgres} -d ${ORDER_DB_NAME:-orderdb}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - jacapp-network
+
+  # --- Order Service (not exposed: reachable only via the gateway) ---
+  order-app:
+    build: ../orderService
+    container_name: order-service-app
+    depends_on:
+      order-db:
+        condition: service_healthy
+      user-app:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+      - POSTGRES_HOST=order-db
+      - POSTGRES_DB=${ORDER_DB_NAME:-orderdb}
+      - POSTGRES_USER=${ORDER_DB_USERNAME:-postgres}
+      - POSTGRES_PASSWORD=${ORDER_DB_PASSWORD:?ORDER_DB_PASSWORD_is_required}
+      - USER_SERVICE_URL=http://user-app:8081
+      - INTERNAL_API_KEY=${INTERNAL_API_KEY:?INTERNAL_API_KEY_is_required}
+      - KEYCLOAK_JWK_SET_URI=http://keycloak:8080/realms/jacapp/protocol/openid-connect/certs
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
+    healthcheck:
+      test: ["CMD-SHELL", "wget --spider -q http://localhost:8082/actuator/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 40s
+    networks:
+      - jacapp-network
+
+  # --- Kafka (shared event bus: paymentService -> orderService) ---
+  # Single-node KRaft broker, no ZooKeeper. INTERNAL is used by containers; the
+  # EXTERNAL listener is only for a local docker-compose.override.yaml (see README).
+  kafka:
+    image: apache/kafka:4.0.0
+    container_name: jacapp-kafka
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://:29092,EXTERNAL://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:${KAFKA_PORT:-9092}
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    networks:
+      - jacapp-network
+
+  # --- Payment Service DB (MongoDB) ---
+  payment-db:
+    image: mongo:7
+    container_name: payment-service-mongo
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_USERNAME:-root}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASSWORD:?MONGO_PASSWORD_is_required}
+      MONGO_INITDB_DATABASE: ${PAYMENT_DB_NAME:-paymentdb}
+    volumes:
+      - payment_db_data:/data/db
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet --eval 'db.adminCommand(\"ping\")' --username $$MONGO_INITDB_ROOT_USERNAME --password $$MONGO_INITDB_ROOT_PASSWORD --authenticationDatabase admin || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - jacapp-network
+
+  # --- Payment Service (not exposed: reachable only via the gateway) ---
+  payment-app:
+    build: ../paymentService
+    container_name: payment-service-app
+    depends_on:
+      payment-db:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+      # A payment is validated against the order before it is accepted, so the
+      # order service must be reachable when payment-app starts.
+      order-app:
+        condition: service_healthy
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+      # Credentials are passed separately and percent-encoded in Java: a raw
+      # password in MONGODB_URI would break on @ : / or % characters.
+      - MONGODB_HOST=payment-db
+      - MONGODB_PORT=27017
+      - MONGODB_USERNAME=${MONGO_USERNAME:-root}
+      - MONGODB_PASSWORD=${MONGO_PASSWORD:?MONGO_PASSWORD_is_required}
+      - MONGODB_DATABASE=${PAYMENT_DB_NAME:-paymentdb}
+      - MONGODB_AUTH_DATABASE=admin
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
+      - KEYCLOAK_JWK_SET_URI=http://keycloak:8080/realms/jacapp/protocol/openid-connect/certs
+      - ORDER_SERVICE_URL=http://order-app:8082
+      - INTERNAL_API_KEY=${INTERNAL_API_KEY:?INTERNAL_API_KEY_is_required}
+    healthcheck:
+      test: ["CMD-SHELL", "wget --spider -q http://localhost:8083/actuator/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 40s
+    networks:
+      - jacapp-network
+
+  # --- API Gateway (single entry point) ---
+  api-gateway:
+    build: ../apiGateway
+    container_name: api-gateway
+    depends_on:
+      keycloak:
+        condition: service_healthy
+      user-app:
+        condition: service_healthy
+      order-app:
+        condition: service_healthy
+      payment-app:
+        condition: service_healthy
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+      - KEYCLOAK_ADMIN_URL=http://keycloak:8080
+      - KEYCLOAK_JWK_SET_URI=http://keycloak:8080/realms/jacapp/protocol/openid-connect/certs
+      - KEYCLOAK_CLIENT_SECRET=${JC_CLIENT_SECRET:?JC_CLIENT_SECRET_is_required}
+      - USER_SERVICE_URL=http://user-app:8081
+      - ORDER_SERVICE_URL=http://order-app:8082
+      - PAYMENT_SERVICE_URL=http://payment-app:8083
+      - INTERNAL_API_KEY=${INTERNAL_API_KEY:?INTERNAL_API_KEY_is_required}
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget --spider -q http://localhost:8080/actuator/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 40s
+    networks:
+      - jacapp-network
+
+networks:
+  jacapp-network:
+    name: jacapp-network
+    driver: bridge
+
+volumes:
+  keycloak_db_data:
+  user_db_data:
+  order_db_data:
+  payment_db_data:
+  kafka_data:

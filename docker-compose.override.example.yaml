@@ -1,0 +1,16 @@
+# Optional overrides for local debugging. Copy to docker-compose.override.yaml
+# (git-ignored) and run compose as usual — the override is picked up automatically.
+#
+# The committed compose publishes only the gateway port (8080): everything else
+# stays on the internal network.
+services:
+  keycloak:
+    ports:
+      - "8180:8080"   # admin console / direct token endpoint
+      - "9000:9000"   # health & metrics
+  kafka:
+    ports:
+      - "${KAFKA_PORT:-9092}:9092"
+  payment-db:
+    ports:
+      - "${PAYMENT_DB_PORT:-27018}:27017"
